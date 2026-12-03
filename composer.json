@@ -29,7 +29,7 @@
   },
   "extra": {
     "branch-alias": {
-      "dev-development": "3.0.x-dev"
+      "dev-development": "3.1.x-dev"
     }
   }
 }
