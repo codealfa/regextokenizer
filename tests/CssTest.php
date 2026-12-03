@@ -17,7 +17,16 @@ use CodeAlfa\RegexTokenizer\Css;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
+use function array_filter;
+use function array_map;
+use function array_values;
+use function file_get_contents;
+use function implode;
+use function md5;
 use function preg_match;
+use function preg_match_all;
+use function strlen;
+use function trim;
 
 class CssTest extends TestCase
 {
@@ -170,8 +179,145 @@ class CssTest extends TestCase
                 'cssRule' => /** @lang CSS */ 'label {font-family: system-ui; input{border: blue 2px dashed;}}',
                 'selector' => 'label ',
                 'message' => 'nesting rule'
-            ]
+            ],
+            'nested parentheses' => [
+                'cssRule' => /** @lang CSS */ ':is(:not(.a, .b), .c) p, .d{display:block;}',
+                'selector' => ':is(:not(.a, .b), .c) p, .d',
+                'message' => 'nested parentheses'
+            ],
+            'braces in an attribute value' => [
+                'cssRule' => /** @lang CSS */ '[data-x="{a, b}"], .c{display:block;}',
+                'selector' => '[data-x="{a, b}"], .c',
+                'message' => 'braces in an attribute value'
+            ],
+            'escaped bracket and parenthesis' => [
+                'cssRule' => /** @lang CSS */ '.w-\\[calc\\(100\\%-1rem\\)\\], .foo\\({display:block;}',
+                'selector' => '.w-\\[calc\\(100\\%-1rem\\)\\], .foo\\(',
+                'message' => 'escaped bracket and parenthesis'
+            ],
+            'comment between selectors' => [
+                'cssRule' => /** @lang CSS */ '.a /* x, ( */, .c{display:block;}',
+                'selector' => '.a /* x, ( */, .c',
+                'message' => 'comment between selectors'
+            ],
+            'trailing comma' => [
+                'cssRule' => /** @lang CSS */ '.a,{display:block;}',
+                'selector' => '.a,',
+                'message' => 'trailing comma'
+            ],
+            'at-rule prelude without a space' => [
+                'cssRule' => /** @lang CSS */ '@media(min-width: 620px){hr.a{width:100%}}',
+                'selector' => 'hr.a',
+                'message' => 'a fragment of the prelude, `620px)`, is not a selector'
+            ],
         ];
+    }
+
+    public function testASelectorWithAnUnclosedBracketIsNotMatched(): void
+    {
+        $selectorsList = self::cssSelectorListToken();
+
+        $this->assertSame(0, preg_match("#{$selectorsList}#ix", '.a:not(.b{display:block;}'));
+        $this->assertSame(0, preg_match("#{$selectorsList}#ix", 'a[title{display:block;}'));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function cssSelectorData(): array
+    {
+        return [
+            'one selector' => ['body', ['body']],
+            'top-level commas' => ['.a, .b,.c', ['.a', '.b', '.c']],
+            'whitespace and empty selectors' => ["  .a  ,\n .b  ,,", ['.a', '.b']],
+            'comma in :is()' => [':is(.a, .b) p, .c', [':is(.a, .b) p', '.c']],
+            'comma in :nth-child(of S)' => ['li:nth-child(2n+1 of .x, .y), li', ['li:nth-child(2n+1 of .x, .y)', 'li']],
+            'nested parentheses' => [':is(:not(.a, .b), .c) p, .d', [':is(:not(.a, .b), .c) p', '.d']],
+            'deeply nested parentheses' => [
+                '.x:where(:is(:not(:has(.a, .b), .c), .d), .e) > p, .f',
+                ['.x:where(:is(:not(:has(.a, .b), .c), .d), .e) > p', '.f'],
+            ],
+            'comma in a quoted attribute value' => ['[data-x="a,b"], .c', ['[data-x="a,b"]', '.c']],
+            'comma in a single-quoted attribute value' => ["[data-x='a,b'], .c", ["[data-x='a,b']", '.c']],
+            'parenthesis in an attribute value inside :is()' => [
+                ':is([title=")"], .x) p, .c',
+                [':is([title=")"], .x) p', '.c'],
+            ],
+            'bracket in a quoted attribute value' => ['[title="]"], .c', ['[title="]"]', '.c']],
+            'escaped quote in a quoted value' => ['[title="a\\",b"], .c', ['[title="a\\",b"]', '.c']],
+            'escaped comma' => ['.a\\,b, .c', ['.a\\,b', '.c']],
+            'escaped parenthesis' => ['.foo\\(, .c', ['.foo\\(', '.c']],
+            'escaped quotes' => [".content-\\[\\'\\'\\], .c", [".content-\\[\\'\\'\\]", '.c']],
+            'hex escape' => ['.\\31 0, .c', ['.\\31 0', '.c']],
+            'comma in a comment' => ['.a /* x, y */, .c', ['.a /* x, y */', '.c']],
+            'parenthesis in a comment' => ['.a /* ( */, .c', ['.a /* ( */', '.c']],
+            'nested rule with &' => ['& > .a, &:hover', ['& > .a', '&:hover']],
+        ];
+    }
+
+    /**
+     * @param list<string> $expected
+     */
+    #[DataProvider('cssSelectorData')]
+    public function testCssSelectorToken(string $selectorList, array $expected): void
+    {
+        $selector = self::cssSelectorToken();
+
+        preg_match_all("#{$selector}#ix", $selectorList, $matches);
+        $selectors = array_values(array_filter(array_map('trim', $matches[0]), fn(string $s): bool => $s !== ''));
+
+        $this->assertSame($expected, $selectors);
+    }
+
+    public function testTheSelectorTokenCanBeUsedMoreThanOnceInARegex(): void
+    {
+        $first = self::cssSelectorToken();
+        $second = self::cssSelectorToken();
+
+        $this->assertSame(1, preg_match("#^{$first},{$second}$#", ':is(.a, .b) p,:not(.c, .d)'));
+    }
+
+    /**
+     * The rules matched in each stylesheet of _data/css, as their count and a hash of their offsets and lengths.
+     * Recorded when cssSelectorListToken() was rebuilt on cssSelectorToken(), with the rules the old token matched:
+     * the same everywhere but in the minified Vanilla Framework, whose `@media(min-width: 620px){...}` has no space
+     * before its parenthesis. The old token matched `620px)` as a selector there, with the whole @media block as its
+     * declarations; the new one doesn't, and matches the rules inside instead.
+     *
+     * @return array<string, array{string, int, string}>
+     */
+    public static function cssRuleMatchesData(): array
+    {
+        return [
+            'bootstrap' => ['bootstrap.css', 1313, '49f36c5a6f49a822fc83bcc0944a228e'],
+            'bulma' => ['bulma.css', 2918, '5654d9d87f52d46ebac7e73c233ac694'],
+            'cirrus' => ['cirrus.css', 2530, '881a1b3db8f2da4bff9da1a34614f803'],
+            'foundation' => ['foundation.css', 945, '2f0293ed7de7ce4631abb72318f837da'],
+            'pico' => ['pico.css', 366, '570697c0a9faec663283c54b4594bd00'],
+            'uikit' => ['uikit.css', 1489, '027ef43c64d07b6e7f32046ed85db911'],
+            'vanilla-framework' => ['vanilla-framework.css', 1467, '49b45a6c2901eff1f2c50354bd10635e'],
+            'bootstrap.min' => ['min/bootstrap.min.css', 1312, '889bbbd5fe71f86f261679e1e5a1b7ee'],
+            'bulma.min' => ['min/bulma.min.css', 2893, 'ba85b4a5ab2d3d54d6178b2c7a9cd656'],
+            'cirrus.min' => ['min/cirrus.min.css', 1931, '33bce8efc60e894d27529790d7078ca3'],
+            'foundation.min' => ['min/foundation.min.css', 945, 'b4389ec3ecc2416877fc01084f47097e'],
+            'pico.min' => ['min/pico.min.css', 366, 'a259cf2bea5ecf3652b395cfbd678192'],
+            'uikit.min' => ['min/uikit.min.css', 1489, 'c1f615ad044a159200d9997b31aa9ad9'],
+            'vanilla-framework.min' => ['min/vanilla-framework.min.css', 1687, '583eb4a2ec900a2d563dbeddcb34a38a'],
+        ];
+    }
+
+    #[DataProvider('cssRuleMatchesData')]
+    public function testTheRulesMatchedInAStylesheet(string $file, int $count, string $signature): void
+    {
+        $regex = '#' . self::cssSelectorListToken() . self::cssBlockToken() . '#s';
+
+        preg_match_all($regex, file_get_contents(__DIR__ . "/_data/css/{$file}"), $matches, PREG_OFFSET_CAPTURE);
+
+        $this->assertCount($count, $matches[0]);
+        $this->assertSame(
+            $signature,
+            md5(implode(',', array_map(fn(array $m): string => $m[1] . ':' . strlen($m[0]), $matches[0])))
+        );
     }
 
     #[DataProvider('cssSelectorListData')]
